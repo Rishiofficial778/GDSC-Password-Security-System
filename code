@@ -1,0 +1,333 @@
+#include <Keypad.h>
+#include <Preferences.h>
+#include <ESP32Servo.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+
+// ============== PIN CONFIGURATION ==============
+#define RED_LED    25
+#define GREEN_LED  26
+#define SERVO_PIN  27
+
+#define SDA_PIN    23
+#define SCL_PIN    22
+
+// ================= LCD =========================
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// ================= KEYPAD ======================
+const byte ROWS = 4;
+const byte COLS = 4;
+
+char keys[ROWS][COLS] = {
+  {'1', '2', '3', 'A'},
+  {'4', '5', '6', 'B'},
+  {'7', '8', '9', 'C'},
+  {'*', '0', '#', 'D'}
+};
+
+// Matches diagram.json: esp:D13, esp:D14, esp:D33, esp:D4
+byte rowPins[ROWS] = {13, 14, 33, 4};
+byte colPins[COLS] = {18, 19, 21, 32};
+
+Keypad keypad = Keypad(makeKeymap(keys), rowPins, colPins, ROWS, COLS);
+
+// ================= OBJECTS =====================
+Preferences preferences;
+Servo lockServo;
+
+// ================= PASSWORD ====================
+String correctPassword;
+String enteredPassword = "";
+
+enum PasswordMode {
+  NORMAL_MODE,
+  VERIFY_OLD_PASSWORD,
+  ENTER_NEW_PASSWORD
+};
+
+PasswordMode mode = NORMAL_MODE;
+
+// ================= SECURITY ====================
+int wrongAttempts = 0;
+
+bool lockedOut = false;
+bool safeOpen = false;
+
+unsigned long lockoutStart = 0;
+unsigned long unlockStart = 0;
+
+const unsigned long LOCKOUT_TIME = 30000;
+const unsigned long UNLOCK_TIME = 5000;
+
+const int LOCK_POSITION = 0;
+const int UNLOCK_POSITION = 90;
+
+int previousLockoutSeconds = -1;
+
+// ================= LCD FUNCTIONS ===============
+void showMessage(String line1, String line2) {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print(line1.substring(0, 16));
+  lcd.setCursor(0, 1);
+  lcd.print(line2.substring(0, 16));
+}
+
+void updateDisplay() {
+  String prefix;
+
+  if (mode == NORMAL_MODE) {
+    prefix = "Pass: ";
+  } else if (mode == VERIFY_OLD_PASSWORD) {
+    prefix = "Old pass: ";
+  } else {
+    prefix = "New pass: ";
+  }
+
+  lcd.setCursor(0, 1);
+  lcd.print(prefix);
+  lcd.setCursor(prefix.length(), 1);
+
+  for (int i = 0; i < (int)enteredPassword.length(); i++) {
+    lcd.print("*");
+  }
+  for (int i = enteredPassword.length(); i < 4; i++) {
+    lcd.print(" ");
+  }
+}
+
+void showEntryScreen() {
+  lcd.clear();
+
+  if (mode == NORMAL_MODE) {
+    lcd.setCursor(0, 0);
+    lcd.print("ENTER PASSWORD");
+  } else if (mode == VERIFY_OLD_PASSWORD) {
+    lcd.setCursor(0, 0);
+    lcd.print("CHANGE PASSWORD");
+  } else {
+    lcd.setCursor(0, 0);
+    lcd.print("PASS VERIFIED");
+  }
+
+  updateDisplay();
+}
+
+// ================= WRONG PASSWORD ==============
+void wrongPassword() {
+  wrongAttempts++;
+  enteredPassword = "";
+
+  showMessage("WRONG PASSWORD", "Attempts: " + String(wrongAttempts) + "/3");
+  Serial.println("Wrong Password!");
+  delay(1200);
+
+  if (wrongAttempts >= 3) {
+    lockedOut = true;
+    lockoutStart = millis();
+    previousLockoutSeconds = -1;
+    mode = NORMAL_MODE;
+
+    showMessage("SYSTEM LOCKED", "Wait 30 seconds");
+    Serial.println("SYSTEM LOCKED");
+  } else {
+    showEntryScreen();
+  }
+}
+
+// ================= PASSWORD CHECK ==============
+void checkPassword() {
+  enteredPassword.trim();
+
+  if (enteredPassword.length() != 4) {
+    enteredPassword = "";
+    showMessage("INVALID INPUT", "Enter 4 digits");
+    delay(1000);
+    showEntryScreen();
+    return;
+  }
+
+  // NORMAL PASSWORD CHECK
+  if (mode == NORMAL_MODE) {
+    if (enteredPassword == correctPassword) {
+      wrongAttempts = 0;
+      safeOpen = true;
+      unlockStart = millis();
+
+      lockServo.write(UNLOCK_POSITION);
+      digitalWrite(RED_LED, LOW);
+      digitalWrite(GREEN_LED, HIGH);
+
+      showMessage("ACCESS GRANTED", "SAFE UNLOCKED");
+      Serial.println("ACCESS GRANTED");
+    } else {
+      wrongPassword();
+    }
+  }
+  // VERIFY OLD PASSWORD
+  else if (mode == VERIFY_OLD_PASSWORD) {
+    if (enteredPassword == correctPassword) {
+      mode = ENTER_NEW_PASSWORD;
+      wrongAttempts = 0;
+      Serial.println("OLD PASSWORD VERIFIED");
+      showEntryScreen();
+    } else {
+      mode = NORMAL_MODE;
+      wrongPassword();
+    }
+  }
+  // SAVE NEW PASSWORD
+  else if (mode == ENTER_NEW_PASSWORD) {
+    String newPassword = enteredPassword;
+    size_t result = preferences.putString("password", newPassword);
+
+    if (result > 0) {
+      correctPassword = newPassword;
+      mode = NORMAL_MODE;
+      wrongAttempts = 0;
+
+      showMessage("PASSWORD CHANGED", "Saved in memory");
+      Serial.println("PASSWORD CHANGED SUCCESSFULLY");
+      delay(2000);
+      showEntryScreen();
+    } else {
+      mode = NORMAL_MODE;
+      showMessage("SAVE FAILED", "Old pass retained");
+      Serial.println("PASSWORD SAVE FAILED");
+      delay(1500);
+      showEntryScreen();
+    }
+  }
+
+  enteredPassword = "";
+}
+
+// ================= SETUP =======================
+void setup() {
+  Serial.begin(115200);
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+  lcd.init();
+  lcd.backlight();
+
+  showMessage("SMART SECURITY", "SYSTEM STARTING");
+
+  pinMode(RED_LED, OUTPUT);
+  pinMode(GREEN_LED, OUTPUT);
+
+  lockServo.setPeriodHertz(50);
+  lockServo.attach(SERVO_PIN, 500, 2400);
+  lockServo.write(LOCK_POSITION);
+
+  digitalWrite(RED_LED, HIGH);
+  digitalWrite(GREEN_LED, LOW);
+
+  keypad.setDebounceTime(50);
+
+  if (!preferences.begin("security", false)) {
+    showMessage("MEMORY ERROR", "Restart ESP32");
+    while (true) {
+      delay(1000);
+    }
+  }
+
+  correctPassword = preferences.getString("password", "1234");
+  if (correctPassword.length() != 4) {
+    correctPassword = "1234";
+    preferences.putString("password", correctPassword);
+  }
+
+  Serial.println("======================");
+  Serial.println("SMART SECURITY SYSTEM");
+  Serial.println("======================");
+  Serial.println("Default password: " + correctPassword);
+  Serial.println("Press A to change password");
+
+  delay(1500);
+  showEntryScreen();
+}
+
+// ================= MAIN LOOP ===================
+void loop() {
+  unsigned long now = millis();
+
+  // 30 SECOND LOCKOUT
+  if (lockedOut) {
+    digitalWrite(RED_LED, (now / 300) % 2);
+    digitalWrite(GREEN_LED, LOW);
+
+    if (now - lockoutStart >= LOCKOUT_TIME) {
+      lockedOut = false;
+      wrongAttempts = 0;
+      previousLockoutSeconds = -1;
+      digitalWrite(RED_LED, HIGH);
+      Serial.println("LOCKOUT FINISHED");
+      showEntryScreen();
+      return;
+    }
+
+    int remainingSeconds = (LOCKOUT_TIME - (now - lockoutStart) + 999) / 1000;
+    if (remainingSeconds != previousLockoutSeconds) {
+      previousLockoutSeconds = remainingSeconds;
+      showMessage("SYSTEM LOCKED", "Wait " + String(remainingSeconds) + " sec");
+    }
+    return;
+  }
+
+  // AUTOMATIC SERVO LOCKING
+  if (safeOpen) {
+    if (now - unlockStart >= UNLOCK_TIME) {
+      safeOpen = false;
+      lockServo.write(LOCK_POSITION);
+      digitalWrite(RED_LED, HIGH);
+      digitalWrite(GREEN_LED, LOW);
+
+      Serial.println("SAFE LOCKED AGAIN");
+      showMessage("SAFE LOCKED", "Enter password");
+      delay(1000);
+      showEntryScreen();
+    }
+    return;
+  }
+
+  // READ KEYPAD
+  char key = keypad.getKey();
+  if (key == NO_KEY) return;
+
+  Serial.print("Key pressed: ");
+  Serial.println(key);
+
+  // CLEAR KEY
+  if (key == '*') {
+    Serial.println("CLEARED");
+    enteredPassword = "";
+    updateDisplay();
+    return;
+  }
+
+  // SUBMIT KEY
+  if (key == '#') {
+    Serial.println("SUBMITTED: " + enteredPassword);
+    checkPassword();
+    return;
+  }
+
+  // CHANGE PASSWORD KEY
+  if (key == 'A' && mode == NORMAL_MODE) {
+    mode = VERIFY_OLD_PASSWORD;
+    enteredPassword = "";
+    Serial.println("CHANGE PASSWORD");
+    showEntryScreen();
+    return;
+  }
+
+  // ACCEPT ONLY FOUR DIGITS
+  if (key >= '0' && key <= '9') {
+    if (enteredPassword.length() < 4) {
+      enteredPassword += key;
+      updateDisplay();
+    }
+    return;
+  }
+}
